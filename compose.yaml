@@ -1,0 +1,12 @@
+services:
+  linux-host:
+    build: .
+    image: mini-container-lab
+    container_name: mini-container-lab
+    hostname: linux-host
+    # Needed so we can create namespaces, mount filesystems and write cgroups.
+    # This gives wide access to Docker's Linux VM: only run code you trust.
+    privileged: true
+    # Docker's machine gets its own view of the cgroup tree.
+    cgroup: private
+    init: true

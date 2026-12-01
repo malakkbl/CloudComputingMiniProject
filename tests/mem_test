@@ -1,0 +1,23 @@
+#!/bin/sh
+# Keeps taking 10 MB more memory until it reaches the target.
+# If the target is above the container limit, the kernel kills it (OOM).
+# Usage: mem_test [target_MB]
+
+target="${1:-200}"
+echo "Trying to use $target MB of memory, 10 MB at a time..."
+
+awk -v target="$target" 'BEGIN {
+    for (used = 10; used <= target; used += 10) {
+        block[used] = sprintf("%10485760s", "")   # a 10 MB string
+        print "  holding about " used " MB"
+        fflush()
+        system("sleep 0.2")
+    }
+}'
+status=$?
+
+if [ "$status" -eq 0 ]; then
+    echo "Finished: the memory limit was not reached."
+else
+    echo "mem_test was KILLED (exit code $status): memory limit reached."
+fi

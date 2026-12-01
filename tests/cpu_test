@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs an endless loop for a few seconds, then reports how much CPU it got.
+# Usage: cpu_test [seconds]
+
+seconds="${1:-10}"
+echo "Running a busy loop for $seconds seconds..."
+
+( while :; do :; done ) &
+pid=$!
+sleep "$seconds"
+
+# Fields 14 and 15 of /proc/<pid>/stat are the CPU time used (user + system),
+# counted in "ticks". There are 100 ticks per second.
+ticks=$(awk '{ print $14 + $15 }' "/proc/$pid/stat")
+kill "$pid"
+
+# ticks / (seconds * 100) * 100% is the same as ticks / seconds
+echo "Average CPU usage: $((ticks / seconds))% of one core"

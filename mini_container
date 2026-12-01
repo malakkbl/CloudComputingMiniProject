@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+
+
+set -euo pipefail
+
+CGROUP_ROOT="/sys/fs/cgroup"
+CGROUP_BASE="$CGROUP_ROOT/mini_container"       # parent cgroup of all our containers
+BASE_ROOTFS="${BASE_ROOTFS:-/opt/rootfs}"       # clean Linux filesystem we copy from
+CONTAINERS_DIR="/var/lib/mini_container"        # one folder per running container
+MAX_PROCESSES=64                                # process limit per container
+CPU_PERIOD=100000                               # 100 ms, in microseconds
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+# The name is used in file paths, so only allow safe characters.
+check_name() {
+    [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,31}$ ]] ||
+        die "invalid name '$1' (use letters, digits and '-', max 32 characters)"
+}
+
+check_system() {
+    [[ $EUID -eq 0 ]] || die "you must run this as root"
+    [[ -f "$CGROUP_ROOT/cgroup.controllers" ]] || die "cgroup v2 was not found"
+    [[ -d "$BASE_ROOTFS" ]] || die "root filesystem not found in $BASE_ROOTFS"
+}
+
+# Part of cgroups
+
+# Let the children of a cgroup use the cpu, memory and pids controllers
+enable_controllers() {
+    echo "+cpu +memory +pids" 2>/dev/null > "$1/cgroup.subtree_control"
+}
+
+prepare_cgroups() {
+    # cgroup v2 rule: a cgroup cannot hold processes AND give controllers to its children. Inside Docker, our processes start in the top cgroup, so
+    # if enabling fails we first move them into a separate child cgroup.
+    if ! enable_controllers "$CGROUP_ROOT"; then
+        mkdir -p "$CGROUP_ROOT/host_processes"
+        # Copy the list first: it changes while we move processes.
+        local pid pids
+        pids=$(cat "$CGROUP_ROOT/cgroup.procs")
+        for pid in $pids; do
+            # a process may have already exited, so errors are ignored here
+            echo "$pid" 2>/dev/null > "$CGROUP_ROOT/host_processes/cgroup.procs" || true
+        done
+        enable_controllers "$CGROUP_ROOT" || die "could not enable cgroup controllers"
+    fi
+
+    mkdir -p "$CGROUP_BASE"
+    enable_controllers "$CGROUP_BASE" || die "could not enable cgroup controllers"
+}
+
+set_limits() {
+    local cgroup="$1" memory_mb="$2" cpu_percent="$3"
+
+    # Memory: hard limit. Swap is disabled so the limit cannot be bypassed.
+    echo "${memory_mb}M" > "$cgroup/memory.max"
+    if [[ -f "$cgroup/memory.swap.max" ]]; then
+        echo 0 > "$cgroup/memory.swap.max"
+    fi
+
+    # CPU: "quota period". 50% means 50 ms of CPU time every 100 ms.
+    echo "$((cpu_percent * CPU_PERIOD / 100)) $CPU_PERIOD" > "$cgroup/cpu.max"
+
+    # Processes: protects the host against fork bombs.
+    echo "$MAX_PROCESSES" > "$cgroup/pids.max"
+}
+
+# Read one value from a "key value" file such as cpu.stat or memory.events.
+read_stat() {
+    awk -v key="$2" '$1 == key { print $2 }' "$1"
+}
+
+# Runs automatically when the container stops (or if something fails).
+cleanup() {
+    local name="$1"
+    local cgroup="$CGROUP_BASE/$name"
+
+    echo
+    echo "--- Container '$name' stopped ---"
+    echo "Processes killed for using too much memory: $(read_stat "$cgroup/memory.events" oom_kill)"
+    echo "Times the CPU was throttled:                $(read_stat "$cgroup/cpu.stat" nr_throttled)"
+
+    # Kill anything still running, then delete the cgroup and the files.
+    if [[ -f "$cgroup/cgroup.kill" ]]; then
+        echo 1 > "$cgroup/cgroup.kill"
+    fi
+    for _ in {1..10}; do
+        rmdir "$cgroup" 2>/dev/null && break
+        sleep 0.2
+    done
+    rm -rf "$CONTAINERS_DIR/$name"
+}
+
+# Part of Commands
+
+run_container() {
+    if [[ $# -lt 3 ]]; then
+        echo "Usage: mini_container run <name> <memory_MB> <cpu_percent> [command...]" >&2
+        exit 1
+    fi
+    local name="$1" memory_mb="$2" cpu_percent="$3"
+    shift 3
+    local command=("$@")
+    [[ ${#command[@]} -gt 0 ]] || command=(/bin/sh)
+
+    check_name "$name"
+    [[ "$memory_mb" =~ ^[1-9][0-9]*$ ]] || die "memory must be a whole number of MB greater than 0"
+    [[ "$cpu_percent" =~ ^[1-9][0-9]*$ ]] || die "CPU must be a whole number greater than 0 (100 = one full core)"
+    check_system
+    prepare_cgroups
+
+    # Step 1: create the cgroup. mkdir fails if the name is already in use.
+    local cgroup="$CGROUP_BASE/$name"
+    mkdir "$cgroup" 2>/dev/null || die "container '$name' already exists"
+    # shellcheck disable=SC2064  # we want $name to be expanded now
+    trap "cleanup '$name'" EXIT
+    set_limits "$cgroup" "$memory_mb" "$cpu_percent"
+
+    # Step 2: give the container its own copy of the root filesystem.
+    local rootfs="$CONTAINERS_DIR/$name/rootfs"
+    rm -rf "$CONTAINERS_DIR/$name"   # old files can survive a restart
+    mkdir -p "$rootfs"
+    cp -a "$BASE_ROOTFS/." "$rootfs/"
+
+    echo "--- Starting container '$name' ---"
+    echo "Memory limit: ${memory_mb} MB | CPU limit: ${cpu_percent}% | Process limit: $MAX_PROCESSES"
+    echo
+
+    # Step 3: join the cgroup, then create the namespaces.
+    # The ( ) creates a subshell, so only the container enters the cgroup and
+    # this main script stays outside. Child processes inherit the cgroup.
+    local status=0
+    (
+        echo "$BASHPID" > "$cgroup/cgroup.procs"
+        exec unshare --pid --fork --kill-child --mount --uts --ipc \
+            bash "$(realpath "$0")" __init "$name" "$rootfs" "${command[@]}"
+    ) || status=$?
+
+    return "$status"
+}
+
+# Runs INSIDE the new namespaces, as PID 1. Not meant to be called by hand.
+container_init() {
+    [[ $$ -eq 1 ]] || die "__init is for internal use only"
+    local name="$1" rootfs="$2"
+    shift 2
+
+    # UTS namespace: this hostname change is only visible in the container.
+    hostname "$name"
+
+    # Mount namespace: stop our mounts from spreading back to the host.
+    mount --make-rprivate /
+
+    # pivot_root needs the new root to be a mount point.
+    mount --bind "$rootfs" "$rootfs"
+
+    # A new /proc, so that "ps" only shows the container's processes.
+    mkdir -p "$rootfs/proc"
+    mount -t proc -o nosuid,nodev,noexec proc "$rootfs/proc"
+
+    # A minimal /dev with only a few safe devices.
+    mount -t tmpfs -o nosuid,mode=755 tmpfs "$rootfs/dev"
+    local device
+    for device in null zero random urandom tty; do
+        touch "$rootfs/dev/$device"
+        mount --bind "/dev/$device" "$rootfs/dev/$device"
+    done
+
+    # Make the new folder the "/" of the container, then remove the old one.
+    # (Safer than chroot, because the host files are no longer mounted.)
+    mkdir -p "$rootfs/.old_root"
+    cd "$rootfs"
+    pivot_root . .old_root
+    cd /
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    umount -l /.old_root
+    rmdir /.old_root
+
+    # Replace this script with the user's command, so the command becomes PID 1.
+    # "env -i" starts it with a clean set of environment variables.
+    exec env -i PATH="$PATH" HOME=/root TERM="${TERM:-xterm}" \
+        PS1="[$name] \w # " "$@"
+}
+
+list_containers() {
+    check_system
+    printf "%-20s %-14s %-14s %s\n" NAME MEMORY_LIMIT CPU_LIMIT PROCESSES
+    local cgroup memory quota period
+    for cgroup in "$CGROUP_BASE"/*/; do
+        [[ -d "$cgroup" ]] || continue
+        memory=$(cat "$cgroup/memory.max")
+        read -r quota period < "$cgroup/cpu.max"
+        printf "%-20s %-14s %-14s %s\n" \
+            "$(basename "$cgroup")" \
+            "$((memory / 1048576)) MB" \
+            "$((quota * 100 / period))%" \
+            "$(cat "$cgroup/pids.current")"
+    done
+}
+
+# Shows what the kernel reports for a running container (used as evidence).
+show_stats() {
+    if [[ $# -ne 1 ]]; then
+        echo "Usage: mini_container stats <name>" >&2
+        exit 1
+    fi
+    check_name "$1"
+    check_system
+    local cgroup="$CGROUP_BASE/$1"
+    [[ -d "$cgroup" ]] || die "container '$1' is not running"
+
+    echo "cgroup folder:      $cgroup"
+    echo "cpu.max:            $(cat "$cgroup/cpu.max")"
+    echo "memory.max:         $(cat "$cgroup/memory.max") bytes"
+    echo "memory.current:     $(cat "$cgroup/memory.current") bytes"
+    echo "pids.current/max:   $(cat "$cgroup/pids.current") / $(cat "$cgroup/pids.max")"
+    echo "nr_throttled:       $(read_stat "$cgroup/cpu.stat" nr_throttled)"
+    echo "oom_kill:           $(read_stat "$cgroup/memory.events" oom_kill)"
+    echo "PIDs seen by host:  $(tr '\n' ' ' < "$cgroup/cgroup.procs")"
+}
+
+main() {
+    local action="${1:-}"
+    [[ $# -gt 0 ]] && shift
+
+    case "$action" in
+        run)    run_container "$@" ;;
+        list)   list_containers ;;
+        stats)  show_stats "$@" ;;
+        __init) container_init "$@" ;;
+        *)
+            echo "Usage:" >&2
+            echo "  mini_container run <name> <memory_MB> <cpu_percent> [command...]" >&2
+            echo "  mini_container list" >&2
+            echo "  mini_container stats <name>" >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
